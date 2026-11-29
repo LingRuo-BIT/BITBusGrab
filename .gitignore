@@ -2,6 +2,8 @@
 .env
 config.json
 seat_priorities.json
+data/
+*.chlz
 
 # ---> Python
 # Byte-compiled / optimized / DLL files

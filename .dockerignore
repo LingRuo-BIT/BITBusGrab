@@ -1,0 +1,17 @@
+.git
+.gitignore
+.venv
+venv
+env
+__pycache__
+*.py[cod]
+*.log
+*.chlz
+data
+config.json
+seat_priorities.json
+task_plan.md
+findings.md
+progress.md
+
+output/

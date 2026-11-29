@@ -4,6 +4,7 @@
     <meta charset="UTF-8">
     <meta content="width=device-width, initial-scale=1.0" name="viewport">
     <title>班车票务系统</title>
+    <link rel="icon" type="image/svg+xml" href="{{ url_for('static', filename='favicon.svg') }}">
     <link href="{{ url_for('static', filename='css/style.css') }}" rel="stylesheet">
     <link href="{{ url_for('static', filename='css/bootstrap.min.css') }}" rel="stylesheet">
     <link href="{{ url_for('static', filename='css/bootstrap-icons.css') }}" rel="stylesheet">
@@ -78,26 +79,94 @@
         <div class="tab-pane fade" id="tasks" role="tabpanel">
             <div class="card">
                 <div class="card-body">
-                    <div class="d-flex justify-content-between align-items-center mb-3">
+                    <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3">
                         <h5 class="mb-0">抢票任务列表</h5>
-                        <button class="btn btn-sm btn-primary" onclick="refreshTasks()">
-                            <i class="bi bi-arrow-clockwise"></i> 刷新
-                        </button>
+                        <div class="d-flex gap-2">
+                            <button class="btn btn-sm btn-outline-danger" onclick="deleteExpiredTasks(this)" type="button">
+                                <i class="bi bi-trash"></i> 清除过期任务
+                            </button>
+                            <button class="btn btn-sm btn-primary" onclick="refreshTasks()" type="button">
+                                <i class="bi bi-arrow-clockwise"></i> 刷新
+                            </button>
+                        </div>
                     </div>
+                    <button class="btn btn-outline-primary mb-3" onclick="openRecurring()" type="button">
+                        <i class="bi bi-calendar-repeat"></i> 新建重复预约
+                    </button>
+                    <p class="small text-muted">所有发车和开抢时间均为北京时间。重复预约在发车前 1 小时开抢，截止日期含当天。</p>
+                    <div id="scheduleList" class="mb-4"></div>
+                    <div class="row g-2 mb-3">
+                        <div class="col-md-4">
+                            <label class="form-label" for="taskView">任务分组</label>
+                            <select id="taskView" class="form-select" onchange="changeTaskView()">
+                                <option value="active">进行中</option>
+                                <option value="attention">需处理</option>
+                                <option value="history">历史记录</option>
+                                <option value="all" selected>全部任务</option>
+                            </select>
+                        </div>
+                        <div class="col-md-8">
+                            <label class="form-label" for="taskSearch">搜索路线、日期或状态</label>
+                            <input id="taskSearch" class="form-control" type="search" oninput="changeTaskView()" placeholder="例如：良乡、2026-10-16、成功">
+                        </div>
+                    </div>
+                    <div id="taskSummary" class="small text-muted mb-2" aria-live="polite"></div>
                     <div id="taskList"></div>
+                    <div id="taskPagination" class="d-flex gap-2 align-items-center mt-3"></div>
                 </div>
             </div>
         </div>
     </div>
 </div>
 
-<!-- 选座模态框 -->
+<!-- 重复预约无需先查询未来班次 -->
+<div class="modal fade" id="recurringModal" tabindex="-1" aria-labelledby="recurringTitle">
+    <div class="modal-dialog"><div class="modal-content">
+        <div class="modal-header">
+            <h5 class="modal-title" id="recurringTitle">每周重复预约</h5>
+            <button class="btn-close" data-bs-dismiss="modal" type="button" aria-label="关闭"></button>
+        </div>
+        <div class="modal-body">
+            <p class="small text-muted">无需查到未来车次。每次按路线和时间重新匹配当天班次，查不到则等待，发车后跳过。请保持服务运行并及时更新鉴权信息。</p>
+            <label class="form-label" for="recurringRoute">线路方向</label>
+            <select id="recurringRoute" class="form-select mb-3"></select>
+            <div class="row g-2 mb-3">
+                <div class="col-12"><label for="recurringTime" class="form-label">发车时间（北京时间）</label>
+                    <input id="recurringTime" class="form-control" type="time" required>
+                    <small class="text-muted">仅支持普通班车；彩虹班车请到微信公众号预约。</small></div>
+            </div>
+            <fieldset class="mb-3"><legend class="fs-6">重复星期（按乘车日）</legend>
+                <div class="d-flex flex-wrap gap-3" id="recurringWeekdays">
+                    <label><input type="checkbox" name="recurringDay" value="0"> 周一</label>
+                    <label><input type="checkbox" name="recurringDay" value="1"> 周二</label>
+                    <label><input type="checkbox" name="recurringDay" value="2"> 周三</label>
+                    <label><input type="checkbox" name="recurringDay" value="3"> 周四</label>
+                    <label><input type="checkbox" name="recurringDay" value="4"> 周五</label>
+                    <label><input type="checkbox" name="recurringDay" value="5"> 周六</label>
+                    <label><input type="checkbox" name="recurringDay" value="6"> 周日</label>
+                </div>
+            </fieldset>
+            <div class="row g-2 mb-3">
+                <div class="col-6"><label for="recurringStart" class="form-label">开始日期</label><input id="recurringStart" class="form-control" type="date" required></div>
+                <div class="col-6"><label for="recurringEnd" class="form-label">截止日期（含当天）</label><input id="recurringEnd" class="form-control" type="date" required></div>
+            </div>
+            <label for="recurringCount" class="form-label">每次目标数量</label><input id="recurringCount" class="form-control mb-2" type="number" min="1" max="10" step="1" value="1">
+            <label class="d-block mb-2"><input id="recurringAdjacent" type="checkbox" onchange="document.getElementById('recurringCount').disabled=this.checked; if(this.checked) document.getElementById('recurringCount').value=2;"> 双人连座（固定 2 张，可能仅成功一张）</label>
+            <label class="d-block"><input id="recurringAutoCancel" type="checkbox"> 自动取消本轮超额待支付订单</label>
+            <small class="text-muted">沿用当前座位优先级；从任务复制时沿用该任务的优先级。</small>
+        </div>
+        <div class="modal-footer"><button type="button" class="btn btn-secondary" data-bs-dismiss="modal">取消</button>
+            <button type="button" class="btn btn-primary" id="saveRecurringBtn" onclick="saveRecurring()">保存重复预约</button></div>
+    </div></div>
+</div>
+
+<!-- 自动抢票设置 -->
 <div class="modal fade" id="seatModal" tabindex="-1">
     <div class="modal-dialog modal-lg">
         <div class="modal-content">
             <div class="modal-header">
                 <h5 class="modal-title">
-                    <i class="bi bi-grid-3x3"></i> 选择座位
+                    <i class="bi bi-robot"></i> 自动抢票设置
                 </h5>
                 <button class="btn-close" data-bs-dismiss="modal" type="button"></button>
             </div>
@@ -123,25 +192,30 @@
 
                 <div class="mb-3">
                     <div class="form-check form-switch">
-                        <input class="form-check-input" id="autoMode" type="checkbox">
-                        <label class="form-check-label" for="autoMode">
-                            <i class="bi bi-robot"></i> 自动抢票模式（按优先级轮询）
+                        <input class="form-check-input" id="requireAdjacent" type="checkbox" aria-describedby="adjacentHelp">
+                        <label class="form-check-label" for="requireAdjacent">
+                            <i class="bi bi-people-fill"></i> 双人连座（固定 2 张）
                         </label>
                     </div>
-                    <div class="mt-2" id="targetCountGroup" style="display:none;">
-                        <label class="form-label">
+                    <p class="small text-muted mt-2" id="adjacentHelp">仅选择同排相邻座位，不跨过道、不改抢散座。两张分别下单，可能仅抢到一张；系统会保留订单并提示处理。</p>
+                    <p class="small text-muted" id="adjacentCandidates" hidden aria-live="polite"></p>
+                    <div class="mt-2" id="targetCountGroup">
+                        <label class="form-label" for="targetCount">
                             <i class="bi bi-bullseye"></i> 目标座位数量
                         </label>
-                        <input class="form-control" id="targetCount" max="10" min="1" oninput="if(this.value < 1) this.value = 1; if(this.value > 10) this.value = 10;" type="number"
-                               value="1">
-                        <small class="text-muted">建议不超过剩余座位数</small>
+                        <input class="form-control" id="targetCount" max="10" min="1" step="1" type="number" value="1">
+                        <div class="form-check form-switch mt-2">
+                            <input class="form-check-input" id="autoCancelExcess" type="checkbox">
+                            <label class="form-check-label" for="autoCancelExcess">自动取消本轮超额待支付订单</label>
+                        </div>
+                        <small class="text-warning">仅处理对账确认的本轮新增超额订单；连座未达成时保留已抢订单。</small>
                     </div>
 
                     <!-- 批量设置优先级 -->
                     <div class="mt-3">
                         <small class="text-muted d-block mb-2">
                             <i class="bi bi-info-circle"></i>
-                            右键点击座位可设置单个优先级，或使用下方按钮批量设置
+                            点击或右键点击座位设置优先级，也可用键盘 Enter 或空格打开；下方按钮可批量设置
                         </small>
                         <div class="btn-group btn-group-sm" role="group">
                             <button class="btn btn-outline-danger" onclick="batchSetPriority(1)" type="button">
@@ -162,18 +236,12 @@
                     <div class="seat-map" id="seatMap"></div>
                 </div>
 
-                <div class="selected-seats mt-3 p-3 bg-light rounded">
-                    <strong>
-                        <i class="bi bi-check2-square"></i> 已选座位：
-                    </strong>
-                    <span class="text-primary fw-bold" id="selectedSeats">无</span>
-                </div>
             </div>
             <div class="modal-footer">
                 <button class="btn btn-secondary" data-bs-dismiss="modal" type="button">
                     <i class="bi bi-x-circle"></i> 取消
                 </button>
-                <button class="btn btn-primary" onclick="confirmReservation()" type="button">
+                <button class="btn btn-primary" id="confirmReservationBtn" onclick="confirmReservation()" type="button">
                     <i class="bi bi-lightning-charge"></i> 确认抢票
                 </button>
             </div>
@@ -435,6 +503,7 @@
 </div>
 
 <script src="{{ url_for('static', filename='js/bootstrap.bundle.min.js') }}"></script>
+<script id="seatLayout" type="application/json">{{ seat_layout | tojson }}</script>
 <script src="{{ url_for('static', filename='js/app.js') }}"></script>
 </body>
 </html>

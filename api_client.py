@@ -8,10 +8,27 @@
 """
 
 from datetime import datetime
+import re
+
+from seat_layout import DISABLED_SEATS
 
 from api import ShuttleAPI, APIConfig, UserToken
 from api import ShuttleAPIError, ValidationError, NetworkError, BusinessError
+from api.shuttle import AuthenticationError
 from inform import NotificationManager
+from telemetry import current_task
+
+
+def _reservation_error_type(message):
+    if re.search(r'每天只(?:可以|能)预约[一二两三四五六七八九十百\d]+次', message):
+        return 'DAILY_LIMIT'
+    if re.search(r'(?:一个|同一|每个)班次只(?:可以|能)预约[一二两三四五六七八九十百\d]+个座位', message):
+        return 'ACCOUNT_LIMIT'
+    if '未开启预约' in message:
+        return 'NOT_OPEN'
+    if '座位已被预约' in message or '另行选座' in message:
+        return 'SEAT_TAKEN'
+    return 'UNKNOWN'
 
 
 class BusAPI:
@@ -143,7 +160,7 @@ class BusAPI:
                         continue
 
             # 系统禁用的座位（1、2、49号）
-            disabled_seats = [1, 2, 49]
+            disabled_seats = DISABLED_SEATS
 
             # 生成座位列表
             seats = []
@@ -168,7 +185,7 @@ class BusAPI:
                 seats.append(seat)
 
             # 计算实际可用座位数
-            available_count = reservation_num - len(disabled_seats)
+            available_count = sum(seat['status'] == 'available' for seat in seats)
 
             return {
                 'reserved_count': reserved_count,
@@ -221,19 +238,36 @@ class BusAPI:
             return {
                 'success': success,
                 'message': message if success else f'预订失败: {message}',
-                'seat_id': seat_id
+                'seat_id': seat_id,
+                'error_type': None
             }
 
+        except AuthenticationError as e:
+            return {'success': False, 'error': f"认证失败: {str(e)}", 'error_type': 'AUTH_ERROR', 'seat_id': seat_id}
         except ValidationError as e:
-            return {'success': False, 'error': f"参数验证失败: {str(e)}", 'seat_id': seat_id}
+            return {'success': False, 'error': f"参数验证失败: {str(e)}", 'error_type': 'UNKNOWN', 'seat_id': seat_id}
         except NetworkError as e:
-            return {'success': False, 'error': f"网络请求失败: {str(e)}", 'seat_id': seat_id}
+            return {'success': False, 'error': f"网络请求失败: {str(e)}", 'error_type': 'NETWORK_UNKNOWN', 'seat_id': seat_id}
         except BusinessError as e:
-            return {'success': False, 'error': f"业务错误: {str(e)}", 'seat_id': seat_id}
+            message = str(e)
+            safe_message = message
+            for secret in (self.user_id, self.token.api_token, self.token.api_time):
+                if secret:
+                    safe_message = safe_message.replace(secret, '[REDACTED]')
+            safe_message = re.sub(r'https?://\S+', '[URL]', safe_message)
+            task = current_task.get()
+            if task is not None:
+                task.record_timing('business_error', message=safe_message[:300], seat=seat_id)
+            return {
+                'success': False,
+                'error': f"业务错误: {safe_message}",
+                'error_type': _reservation_error_type(message),
+                'seat_id': seat_id
+            }
         except ShuttleAPIError as e:
-            return {'success': False, 'error': f"API错误: {str(e)}", 'seat_id': seat_id}
+            return {'success': False, 'error': f"API错误: {str(e)}", 'error_type': 'UNKNOWN', 'seat_id': seat_id}
         except Exception as e:
-            return {'success': False, 'error': f"未知错误: {str(e)}", 'seat_id': seat_id}
+            return {'success': False, 'error': f"未知错误: {str(e)}", 'error_type': 'UNKNOWN', 'seat_id': seat_id}
 
     def send_notification(self, title, message):
         """
@@ -244,6 +278,27 @@ class BusAPI:
             message: 通知内容
         """
         self.notification_manager.send_notification(title, message)
+
+    def get_orders(self, status='created', ride_date=''):
+        """获取当前用户订单。"""
+        return self.api.get_order_list(
+            userid=self.user_id,
+            token=self.token,
+            status=status,
+            ride_date=ride_date
+        )
+
+    def cancel_order(self, order_id):
+        """取消订单内部 ID 对应的待支付订单。"""
+        try:
+            message = self.api.cancel_order(str(order_id), self.user_id, self.token)
+            return {'success': message == 'ok', 'message': message, 'order_id': str(order_id)}
+        except NetworkError as e:
+            return {'success': False, 'error': str(e), 'error_type': 'NETWORK_UNKNOWN', 'order_id': str(order_id)}
+        except AuthenticationError as e:
+            return {'success': False, 'error': str(e), 'error_type': 'AUTH_ERROR', 'order_id': str(order_id)}
+        except ShuttleAPIError as e:
+            return {'success': False, 'error': str(e), 'error_type': 'UNKNOWN', 'order_id': str(order_id)}
 
     def close(self):
         """关闭 API 连接"""

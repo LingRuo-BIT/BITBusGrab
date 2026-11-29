@@ -1,0 +1,14 @@
+services:
+  busgrab:
+    build: .
+    container_name: busgrab
+    restart: unless-stopped
+    environment:
+      TZ: Asia/Shanghai
+      BUSGRAB_DATA_DIR: /app/data
+      BUSGRAB_PROXY_HOST: 0.0.0.0
+    ports:
+      - "127.0.0.1:23200:23200"
+      - "127.0.0.1:8888:8888"
+    volumes:
+      - ${BUSGRAB_HOST_DATA_DIR:-./data}:/app/data

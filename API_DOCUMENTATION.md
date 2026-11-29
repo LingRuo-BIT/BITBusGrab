@@ -235,3 +235,22 @@ curl -X POST "http://hqapp1.bit.edu.cn/vehicle/create-order" \
 - 座位编号范围：通常 1..51（以接口返回 total_seats 为准），其中1、2、49使用UI页面锁定（但可通过api接口预定？要我来开车吗！？）。
 - service_time 编码：1..7 分别代表 周一..周日。
 - type: `0` 普通班车；`1` 彩虹班车。
+# 订单查询与取消
+
+## 查询订单
+
+- 方法：`GET`
+- 路径：`/vehicle/get-order-list`
+- 参数：`page`、`limit`、`ride_date`、`status`、`userid`
+- `status=created` 表示待支付订单。
+
+订单返回中的 `id` 是订单内部 ID，`orderid` 是业务订单号。它们都不是创建订单时使用的班车 ID。
+
+## 取消订单
+
+- 方法：`POST`
+- 路径：`/vehicle/cancel-order`
+- Content-Type：`application/x-www-form-urlencoded`
+- 参数：`id=<订单内部ID>&userid=<用户ID>`
+
+成功响应的 `message` 为 `ok`。取消订单是非幂等操作，不进行 HTTP 自动重试；网络结果未知时先重新查询订单状态。

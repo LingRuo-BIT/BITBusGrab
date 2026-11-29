@@ -8,13 +8,51 @@
 """
 
 import logging
+import queue
+import re
 import smtplib
+import threading
+import time
+from urllib.parse import parse_qs, urlsplit
 from email.header import Header
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from typing import Dict, Any
 
 import requests
+
+
+logger = logging.getLogger(__name__)
+logger.setLevel(logging.INFO)
+if not logger.handlers:
+    handler = logging.StreamHandler()
+    handler.setFormatter(logging.Formatter('%(asctime)s %(levelname)s %(name)s: %(message)s'))
+    logger.addHandler(handler)
+logger.propagate = False
+
+_notification_queue = queue.Queue()
+
+
+def _notification_worker():
+    while True:
+        service, title, message = _notification_queue.get()
+        started = time.monotonic()
+        channel = type(service).__name__
+        logger.info("通知开始 channel=%s title=%s", channel, title)
+        try:
+            success = service.send(title, message)
+            logger.log(logging.INFO if success else logging.ERROR,
+                       "通知完成 channel=%s success=%s elapsed_ms=%.1f title=%s",
+                       channel, bool(success), (time.monotonic() - started) * 1000, title)
+        except Exception as e:
+            logger.error("后台通知异常 channel=%s error=%s elapsed_ms=%.1f title=%s",
+                         channel, type(e).__name__, (time.monotonic() - started) * 1000, title)
+        finally:
+            _notification_queue.task_done()
+
+
+for _ in range(2):
+    threading.Thread(target=_notification_worker, daemon=True, name="notification-worker").start()
 
 
 class NotificationService:
@@ -84,12 +122,13 @@ class EmailNotification(NotificationService):
             msg.attach(MIMEText(html_content, 'html', 'utf-8'))
 
             # 发送邮件
+            timeout = int(self.config.get('timeout', 5))
             if smtp_port == 465:
                 # SSL连接
-                server = smtplib.SMTP_SSL(smtp_server, smtp_port)
+                server = smtplib.SMTP_SSL(smtp_server, smtp_port, timeout=timeout)
             else:
                 # TLS连接
-                server = smtplib.SMTP(smtp_server, smtp_port)
+                server = smtplib.SMTP(smtp_server, smtp_port, timeout=timeout)
                 server.starttls()
 
             server.login(sender_email, sender_password)
@@ -100,7 +139,7 @@ class EmailNotification(NotificationService):
             return True
 
         except Exception as e:
-            self.logger.error(f"邮件发送失败: {str(e)}")
+            self.logger.error("邮件发送失败 error=%s smtp_code=%s", type(e).__name__, getattr(e, 'smtp_code', None))
             return False
 
 
@@ -136,18 +175,34 @@ class WeChatWorkNotification(NotificationService):
                 }
             }
 
-            response = requests.post(webhook_url, json=data, timeout=10)
-            result = response.json()
+            response = requests.post(webhook_url, json=data, timeout=5)
+            if not 200 <= response.status_code < 300:
+                self.logger.error("企业微信通知发送失败 HTTP=%s", response.status_code)
+                return False
+            try:
+                result = response.json()
+            except ValueError:
+                self.logger.error("企业微信通知发送失败：响应不是合法 JSON HTTP=%s", response.status_code)
+                return False
+            if not isinstance(result, dict):
+                self.logger.error("企业微信通知发送失败：响应格式异常 HTTP=%s", response.status_code)
+                return False
 
             if result.get('errcode') == 0:
                 self.logger.info(f"企业微信通知发送成功: {title}")
                 return True
             else:
-                self.logger.error(f"企业微信通知发送失败: {result.get('errmsg')}")
+                reason = str(result.get('errmsg', '未提供原因'))
+                for secret in [webhook_url] + parse_qs(urlsplit(webhook_url).query).get('key', []):
+                    if secret:
+                        reason = reason.replace(secret, '[REDACTED]')
+                reason = re.sub(r'https?://\S+', '[URL]', reason)
+                self.logger.error("企业微信通知发送失败 HTTP=%s errcode=%s reason=%s",
+                                  response.status_code, result.get('errcode'), reason[:300])
                 return False
 
         except Exception as e:
-            self.logger.error(f"企业微信通知发送失败: {str(e)}")
+            self.logger.error("企业微信通知发送失败 error=%s timeout_s=5", type(e).__name__)
             return False
 
 
@@ -170,18 +225,11 @@ class NotificationManager:
 
         if 'email' in enabled_methods:
             email_config = config.get('email_config', {})
-            if email_config:
-                self.services.append(EmailNotification(email_config))
-                self.logger.info("邮箱通知已启用")
+            self.services.append(EmailNotification(email_config))
 
         if 'wechat_work' in enabled_methods:
             wechat_config = config.get('wechat_config', {})
-            if wechat_config:
-                self.services.append(WeChatWorkNotification(wechat_config))
-                self.logger.info("企业微信通知已启用")
-
-        if not self.services:
-            self.logger.warning("未启用任何通知服务")
+            self.services.append(WeChatWorkNotification(wechat_config))
 
     def send_notification(self, title: str, message: str):
         """
@@ -192,15 +240,10 @@ class NotificationManager:
             message: 通知内容
         """
         if not self.services:
-            self.logger.info(f"[控制台通知] {title}: {message}")
-            print(f"\n{'=' * 60}")
-            print(f"📢 【{title}】")
-            print(f"{message}")
-            print(f"{'=' * 60}\n")
+            self.logger.warning("通知跳过：未启用可用的通知渠道 title=%s", title)
+            self.logger.info("[控制台通知] %s: %s", title, message)
             return
 
         for service in self.services:
-            try:
-                service.send(title, message)
-            except Exception as e:
-                self.logger.error(f"通知发送失败 ({service.__class__.__name__}): {str(e)}")
+            self.logger.info("通知入队 channel=%s title=%s", type(service).__name__, title)
+            _notification_queue.put((service, title, message))

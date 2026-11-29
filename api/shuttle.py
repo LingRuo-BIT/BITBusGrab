@@ -9,12 +9,14 @@
 
 import json
 import logging
+from urllib.parse import urlsplit
+from telemetry import current_task
 import time
 from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
 from typing import List, Dict, Optional, Any
-from urllib.parse import quote
+from urllib.parse import quote, urlencode
 
 import requests
 from requests.adapters import HTTPAdapter
@@ -199,7 +201,9 @@ class ShuttleAPI:
             total=self.config.max_retries,
             backoff_factor=self.config.retry_backoff_factor,
             status_forcelist=[429, 500, 502, 503, 504],
-            allowed_methods=["GET", "POST"]
+            # create-order is not idempotent; the caller must decide whether a
+            # failed POST is safe to repeat.
+            allowed_methods=["GET"]
         )
 
         adapter = HTTPAdapter(max_retries=retry_strategy)
@@ -254,9 +258,9 @@ class ShuttleAPI:
         if body:
             self.logger.debug(f"Body: {body[:200]}...")
 
+        started = time.perf_counter()
+        response = None
         try:
-            start_time = time.time()
-
             if method == HttpMethod.GET:
                 response = self._session.get(
                     url,
@@ -273,7 +277,7 @@ class ShuttleAPI:
             else:
                 raise ValidationError(f"Unsupported HTTP method: {method}")
 
-            elapsed_time = time.time() - start_time
+            elapsed_time = time.perf_counter() - started
             self.logger.debug(
                 f"Response: status={response.status_code}, "
                 f"time={elapsed_time:.2f}s, "
@@ -295,6 +299,20 @@ class ShuttleAPI:
             raise NetworkError(f"Connection error: {str(e)}")
         except requests.RequestException as e:
             raise NetworkError(f"Request failed: {str(e)}")
+        finally:
+            task = current_task.get()
+            if task is not None:
+                elapsed_ms = (time.perf_counter() - started) * 1000
+                fields = {'status': response.status_code if response is not None else None}
+                if response is not None:
+                    fields['headers_ms'] = round(response.elapsed.total_seconds() * 1000, 3)
+                    retries = getattr(response.raw, 'retries', None)
+                    fields['retries'] = len(retries.history) if retries is not None else 0
+                    fields['server_date'] = response.headers.get('Date')
+                    # requests' elapsed may use wall time on Linux; calibrate with our monotonic duration.
+                    task.observe_server_clock(fields['server_date'], elapsed_ms)
+                task.record_timing('http.' + urlsplit(url).path.rsplit('/', 1)[-1],
+                                   elapsed_ms, **fields)
 
     def _sanitize_headers(self, headers: Dict[str, str]) -> Dict[str, str]:
         """脱敏请求头中的敏感信息"""
@@ -363,28 +381,27 @@ class ShuttleAPI:
         if not userid or not userid.strip():
             raise ValidationError("userid cannot be empty")
 
-        # 构建请求
         encoded_address = quote(address)
-        url = (
-            f"{self.config.base_url}/vehicle/get-list"
-            f"?page=1&limit=20&date={date}"
-            f"&address={encoded_address}&userid={userid}"
-        )
-
         headers = self._get_default_headers(token)
-        body = self._make_request(HttpMethod.GET, url, headers)
-
-        # 解析响应
-        response_data = self._parse_json_response(body, "get_shuttle_list")
-
-        # 检查业务错误码
-        code = response_data.get("code")
-        if code == "SYS_UNKNOWN":
-            raise BusinessError("System error occurred")
-
-        data = response_data.get("data", [])
+        data = []
+        page = 1
+        while True:
+            url = (f"{self.config.base_url}/vehicle/get-list?page={page}&limit=20&date={date}"
+                   f"&address={encoded_address}&userid={userid}")
+            body = self._make_request(HttpMethod.GET, url, headers)
+            response = self._parse_json_response(body, "get_shuttle_list")
+            if response.get('code') == 'SYS_UNKNOWN':
+                raise BusinessError('System error occurred')
+            rows = response.get('data', [])
+            if not isinstance(rows, list):
+                raise BusinessError('Invalid shuttle list response')
+            if any(str(row.get('id')) in {str(item.get('id')) for item in data} for row in rows):
+                raise BusinessError('Shuttle pagination returned duplicate IDs')
+            data.extend(rows)
+            if len(rows) < 20:
+                break
+            page += 1
         self.logger.info(f"Retrieved {len(data)} shuttles for {date} ({address})")
-
         return data
 
     def get_reserved_seats(
@@ -509,6 +526,63 @@ class ShuttleAPI:
             f"seat={seat_number}, date={date}"
         )
 
+        return message
+
+    def get_order_list(
+            self,
+            userid: str,
+            token: UserToken,
+            status: str = "created",
+            ride_date: str = "",
+            page: int = 1,
+            limit: int = 100
+    ) -> List[Dict[str, Any]]:
+        """查询订单列表。"""
+        if not userid or not userid.strip():
+            raise ValidationError("userid cannot be empty")
+        if not token.is_valid():
+            raise ValidationError("Invalid token")
+        if ride_date and not validate_date_format(ride_date):
+            raise ValidationError(f"Invalid date format: {ride_date}")
+
+        query = urlencode({
+            "page": max(1, int(page)),
+            "limit": max(1, min(int(limit), 100)),
+            "ride_date": ride_date,
+            "status": status,
+            "userid": userid
+        })
+        body = self._make_request(
+            HttpMethod.GET,
+            f"{self.config.base_url}/vehicle/get-order-list?{query}",
+            self._get_default_headers(token)
+        )
+        response_data = self._parse_json_response(body, "get_order_list")
+        if response_data.get("message") != "ok":
+            raise BusinessError(f"Order list failed: {response_data.get('message', '')}")
+        return response_data.get("data", [])
+
+    def cancel_order(self, order_id: str, userid: str, token: UserToken) -> str:
+        """取消一个待支付订单。order_id 是订单内部 ID，不是班车 ID。"""
+        if not str(order_id).strip():
+            raise ValidationError("order_id cannot be empty")
+        if not userid or not userid.strip():
+            raise ValidationError("userid cannot be empty")
+        if not token.is_valid():
+            raise ValidationError("Invalid token")
+
+        headers = self._get_default_headers(token)
+        headers["Content-Type"] = "application/x-www-form-urlencoded"
+        body = self._make_request(
+            HttpMethod.POST,
+            f"{self.config.base_url}/vehicle/cancel-order",
+            headers,
+            urlencode({"id": order_id, "userid": userid})
+        )
+        response_data = self._parse_json_response(body, "cancel_order")
+        message = response_data.get("message", "")
+        if message != "ok":
+            raise BusinessError(f"Order cancellation failed: {message}")
         return message
 
     def close(self):

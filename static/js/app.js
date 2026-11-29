@@ -2,8 +2,6 @@
 let currentBusId = null;
 let currentBusInfo = null;
 let currentDate = null;
-let selectedSeats = new Set();
-let isPriorityMode = false;
 
 // 路线配置
 const ROUTE_CONFIG = {
@@ -49,23 +47,8 @@ const ROUTE_CONFIG = {
     }
 };
 
-// 座位布局配置
-const SEAT_LAYOUT = [
-    [1, null, null, null, 2],
-    [3, 4, null, 5, 6],
-    [7, 8, null, 9, 10],
-    [11, 12, null, 13, 14],
-    [15, 16, null, 17, 18],
-    [19, 20, null, 21, 22],
-    [23, 24, null, 25, 26],
-    [27, 28, null, null, null],
-    [29, 30, null, null, null],
-    [31, 32, null, 33, 34],
-    [35, 36, null, 37, 38],
-    [39, 40, null, 41, 42],
-    [43, 44, null, 45, 46],
-    [47, 48, 49, 50, 51]
-];
+// 与后端连座判定共用布局
+const SEAT_LAYOUT = JSON.parse(document.getElementById('seatLayout').textContent);
 
 // 默认座位优先级配置
 let seatPriorities = {}
@@ -81,7 +64,7 @@ let autoCloseTimer = null;
 // 页面加载时初始化
 document.addEventListener('DOMContentLoaded', function () {
     // 设置默认日期为今天
-    document.getElementById('date').valueAsDate = new Date();
+    document.getElementById('date').value = beijingToday();
 
     // 加载配置
     loadConfig();
@@ -92,11 +75,8 @@ document.addEventListener('DOMContentLoaded', function () {
     // 加载座位优先级配置(从服务器)
     loadSeatPriorities();
 
-    // 自动抢票模式切换
-    document.getElementById('autoMode').addEventListener('change', function (e) {
-        document.getElementById('targetCountGroup').style.display =
-            e.target.checked ? 'block' : 'none';
-    });
+    document.getElementById('requireAdjacent').addEventListener('change', updateReservationMode);
+    updateReservationMode();
 
     // 支持回车键查询
     document.getElementById('routeDirection').addEventListener('keypress', function (e) {
@@ -198,30 +178,13 @@ async function saveSeatPriorities() {
     }
 }
 
-// 更新已选座位显示
-function updateSelectedSeats() {
-    const display = document.getElementById('selectedSeats');
-    if (selectedSeats.size === 0) {
-        display.textContent = '无';
-    } else {
-        display.textContent = Array.from(selectedSeats).sort((a, b) => a - b).join(', ');
-    }
-}
-
-// 切换座位选择
-function toggleSeat(seatId) {
-    if (selectedSeats.has(seatId)) {
-        selectedSeats.delete(seatId);
-    } else {
-        selectedSeats.add(seatId);
-    }
-
-    const seatElement = document.querySelector(`[data-seat-id="${seatId}"]`);
-    if (seatElement) {
-        seatElement.classList.toggle('selected');
-    }
-
-    updateSelectedSeats();
+// 双人连座固定为两张，普通自动模式继续使用目标数量。
+function updateReservationMode() {
+    const adjacent = document.getElementById('requireAdjacent').checked;
+    const target = document.getElementById('targetCount');
+    if (adjacent) target.value = 2;
+    target.disabled = adjacent;
+    document.getElementById('adjacentCandidates').hidden = !adjacent;
 }
 
 // ==================== Toast 通知系统 ====================
@@ -489,8 +452,8 @@ function displayBuses(buses) {
             `<button class="btn btn-secondary" disabled>
                                     <i class="bi bi-wechat"></i> 请到微信公众号预约
                                 </button>` :
-            `<button class="btn btn-primary btn-lg" onclick='openSeatSelection(${busJson})'>
-                                    <i class="bi bi-grid-3x3"></i> 选座
+            `<button class="btn btn-primary btn-lg" onclick='openReservation(${busJson})'>
+                                    <i class="bi bi-robot"></i> 自动抢票
                                 </button>`
         }
                         </div>
@@ -501,11 +464,10 @@ function displayBuses(buses) {
     }).join('');
 }
 
-// 打开选座页面 - 全局函数
-window.openSeatSelection = async function (busInfo) {
+// 打开自动抢票设置 - 全局函数
+window.openReservation = async function (busInfo) {
     currentBusId = busInfo.id;
     currentBusInfo = busInfo;
-    selectedSeats.clear();
 
     try {
         const response = await fetch(`/api/seats/${busInfo.id}?date=${currentDate}`);
@@ -530,6 +492,12 @@ function displaySeats(data) {
     document.getElementById('reservedCount').textContent = reservedCount;
     document.getElementById('availableCount').textContent = availableCount;
 
+    const pairs = data.adjacent_pairs || [];
+    document.getElementById('adjacentCandidates').textContent = pairs.length
+        ? `当前可用连座 ${pairs.length} 对：${pairs.map(pair => pair.join(' / ')).join('、')}`
+        : '当前暂无可用连座，任务将在开抢后继续等待，不会改抢散座。';
+    updateReservationMode();
+
     const seatMap = document.getElementById('seatMap');
     const oldLegend = seatMap.parentElement.querySelector('.seat-legend');
     if (oldLegend) oldLegend.remove();
@@ -538,10 +506,9 @@ function displaySeats(data) {
     legend.className = 'seat-legend mb-3';
     legend.innerHTML = `
         <div class="d-flex gap-3 flex-wrap justify-content-center">
-            <div class="legend-item"><span class="seat-sample available"></span><small>可选座位</small></div>
+            <div class="legend-item"><span class="seat-sample available"></span><small>可用座位</small></div>
             <div class="legend-item"><span class="seat-sample reserved"></span><small>已被预订</small></div>
             <div class="legend-item"><span class="seat-sample disabled"></span><small>系统保留</small></div>
-            <div class="legend-item"><span class="seat-sample selected"></span><small>已选中</small></div>
             <div class="legend-item"><span class="seat-sample" style="position: relative;"><span class="seat-priority high" style="position: absolute; top: -5px; right: -5px;">H</span></span><small>高优先级</small></div>
             <div class="legend-item"><span class="seat-sample" style="position: relative;"><span class="seat-priority low" style="position: absolute; top: -5px; right: -5px;">L</span></span><small>低优先级</small></div>
         </div>
@@ -594,15 +561,7 @@ function displaySeats(data) {
                         }
                     } else if (seat.status === 'available') {
                         seatElement.classList.add('available');
-                        seatElement.title = `座位 ${seatNum} - 点击选择 | 右键设置优先级`;
-
-                        // 左键点击选择座位
-                        seatElement.addEventListener('click', (e) => {
-                            e.preventDefault();
-                            if (!isPriorityMode) {
-                                toggleSeat(seatNum);
-                            }
-                        });
+                        seatElement.title = `座位 ${seatNum} - 点击或右键设置优先级`;
 
                         // 右键菜单设置优先级
                         seatElement.addEventListener('contextmenu', (e) => {
@@ -620,6 +579,23 @@ function displaySeats(data) {
                             seatElement.appendChild(priorityBadge);
                         }
                     }
+                    if (['available', 'reserved'].includes(seat.status)) {
+                        const isReserved = seat.status === 'reserved';
+                        seatElement.tabIndex = 0;
+                        seatElement.setAttribute('role', 'button');
+                        seatElement.setAttribute('aria-label', `座位 ${seatNum}，${isReserved ? '已预订' : '可用'}，设置优先级`);
+                        seatElement.addEventListener('click', e => showPriorityMenu(e, seatNum, seatElement, isReserved));
+                        seatElement.addEventListener('keydown', e => {
+                            if (e.key === 'Enter' || e.key === ' ') {
+                                e.preventDefault();
+                                const rect = seatElement.getBoundingClientRect();
+                                showPriorityMenu({clientX: rect.left, clientY: rect.bottom}, seatNum, seatElement, isReserved);
+                            }
+                        });
+                    }
+                } else {
+                    seatElement.classList.add('disabled');
+                    seatElement.title = '当前班车无此座位';
                 }
             }
 
@@ -627,7 +603,6 @@ function displaySeats(data) {
         });
     });
 
-    updateSelectedSeats();
 }
 
 // 显示优先级菜单
@@ -672,6 +647,13 @@ function showPriorityMenu(event, seatNum, seatElement, isReserved = false) {
     `;
 
     document.body.appendChild(menu);
+    menu.querySelector('button').focus();
+    menu.addEventListener('keydown', e => {
+        if (e.key === 'Escape') {
+            menu.remove();
+            seatElement.focus();
+        }
+    });
 
     // 点击其他地方关闭菜单
     setTimeout(() => {
@@ -754,11 +736,10 @@ window.batchSetPriority = function (priority) {
 
 // 确认预定 - 全局函数
 window.confirmReservation = async function () {
-    const autoMode = document.getElementById('autoMode').checked;
-    const targetCount = parseInt(document.getElementById('targetCount').value) || 1;
-
-    if (!autoMode && selectedSeats.size === 0) {
-        toast.warning('请至少选择一个座位');
+    const requireAdjacent = document.getElementById('requireAdjacent').checked;
+    const targetCount = requireAdjacent ? 2 : Number(document.getElementById('targetCount').value);
+    if (!Number.isInteger(targetCount) || targetCount < 1 || targetCount > 10) {
+        toast.warning('目标数量必须是 1 到 10 之间的整数');
         return;
     }
     if (!currentDate) {
@@ -766,6 +747,9 @@ window.confirmReservation = async function () {
         return;
     }
 
+    const submitButton = document.getElementById('confirmReservationBtn');
+    if (submitButton.disabled) return;
+    submitButton.disabled = true;
     try {
         const response = await fetch('/api/reserve', {
             method: 'POST',
@@ -777,11 +761,12 @@ window.confirmReservation = async function () {
                     end_address: currentBusInfo.end_address,
                     origin_time: currentBusInfo.origin_time,
                     end_time: currentBusInfo.end_time,
+                    type: currentBusInfo.type,
                     date: currentDate
                 },
-                seat_ids: Array.from(selectedSeats),
-                auto_mode: autoMode,
+                require_adjacent: requireAdjacent,
                 target_count: targetCount,
+                auto_cancel_excess: document.getElementById('autoCancelExcess').checked,
                 seat_priorities: seatPriorities
             })
         });
@@ -798,15 +783,107 @@ window.confirmReservation = async function () {
         }
     } catch (error) {
         toast.error('网络请求失败: ' + error.message);
+    } finally {
+        submitButton.disabled = false;
     }
 };
+
+let latestTasks = [];
+let taskPage = 1;
+let recurringPriorities = {};
+const taskPageSize = 10;
+const activeTaskStatuses = ['pending', 'waiting', 'resolving', 'running', 'reconciling', 'trimming'];
+const attentionTaskStatuses = ['needs_attention', 'awaiting_confirmation', 'partial'];
+function escapeHtml(value) {
+    return String(value == null ? '' : value).replace(/[&<>"']/g, c => ({'&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;'}[c]));
+}
+function beijingToday() {
+    return new Date(Date.now() + 8 * 3600000).toISOString().slice(0, 10);
+}
+window.openRecurring = function (taskId) {
+    const task = latestTasks.find(t => t.task_id === taskId);
+    const info = task ? task.bus_info : {};
+    document.getElementById('recurringRoute').innerHTML = document.getElementById('routeDirection').innerHTML;
+    document.getElementById('recurringRoute').value = task ? `${info.origin_address}->${info.end_address}` : document.getElementById('routeDirection').value;
+    document.getElementById('recurringTime').value = info.origin_time || '';
+    document.getElementById('recurringStart').value = beijingToday();
+    document.getElementById('recurringEnd').value = '';
+    document.getElementById('recurringCount').value = task ? task.target_count : 1;
+    document.getElementById('recurringAdjacent').checked = !!(task && task.require_adjacent);
+    document.getElementById('recurringCount').disabled = !!(task && task.require_adjacent);
+    document.getElementById('recurringAutoCancel').checked = !!(task && task.auto_cancel_excess);
+    recurringPriorities = task ? task.seat_priorities : seatPriorities;
+    document.querySelectorAll('[name="recurringDay"]').forEach(input => { input.checked = false; });
+    new bootstrap.Modal(document.getElementById('recurringModal')).show();
+};
+window.saveRecurring = async function () {
+    const route = ROUTE_CONFIG[document.getElementById('recurringRoute').value];
+    const originTime = document.getElementById('recurringTime').value;
+    const weekdays = Array.from(document.querySelectorAll('[name="recurringDay"]:checked'), input => Number(input.value));
+    const startDate = document.getElementById('recurringStart').value;
+    const endDate = document.getElementById('recurringEnd').value;
+    const adjacent = document.getElementById('recurringAdjacent').checked;
+    const count = adjacent ? 2 : Number(document.getElementById('recurringCount').value);
+    if (!route || !originTime || !weekdays.length || !startDate || !endDate || endDate < startDate || endDate < beijingToday() || !Number.isInteger(count) || count < 1 || count > 10) {
+        toast.warning('请填写路线、时间、重复星期和有效截止日期，数量为 1–10 张');
+        return;
+    }
+    const button = document.getElementById('saveRecurringBtn');
+    if (button.disabled) return;
+    button.disabled = true;
+    try {
+        const busInfo = {origin_address: route.origin, end_address: route.destination, origin_time: originTime, type:0};
+        const response = await fetch('/api/schedules', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({
+            bus_info: busInfo, weekdays, start_date: startDate, end_date: endDate,
+            target_count: count, require_adjacent: adjacent,
+            auto_cancel_excess: document.getElementById('recurringAutoCancel').checked,
+            seat_priorities: recurringPriorities || {}
+        })});
+        const result = await response.json();
+        if (!result.success) { toast.error(result.error || '保存失败'); return; }
+        bootstrap.Modal.getInstance(document.getElementById('recurringModal')).hide();
+        toast.success('重复预约已保存');
+        document.getElementById('tasks-tab').click();
+        refreshTasks();
+    } catch (error) { toast.error('保存失败: ' + error.message); }
+    finally { button.disabled = false; }
+};
+window.stopRecurring = async function (id) {
+    if (!await showConfirm('停止后不再创建后续任务，并停止正在等待或抢票的本次任务；已经生成的订单仍需核对和支付。', '停止重复预约')) return;
+    try {
+        const response = await fetch(`/api/schedules/${id}/stop`, {method: 'POST'});
+        const result = await response.json();
+        if (result.success) { toast.success('重复预约已停止'); refreshTasks(); }
+        else toast.error(result.error || '停止失败');
+    } catch (error) { toast.error('停止失败: ' + error.message); }
+};
+function displaySchedules(rules) {
+    const weekdays = ['一', '二', '三', '四', '五', '六', '日'];
+    const active = rules.filter(r => r.status === 'active');
+    const past = rules.filter(r => r.status !== 'active');
+    function cards(items) { return items.map(rule => `<div class="border rounded p-3 mb-2">
+        <strong>${escapeHtml(rule.bus_info.origin_address)} → ${escapeHtml(rule.bus_info.end_address)} ${escapeHtml(rule.bus_info.origin_time)}</strong>
+        <span class="badge bg-${rule.status === 'active' ? 'primary' : 'secondary'}">${({active:'重复预约中', stopped:'已停止', completed:'已完成排程'})[rule.status] || ''}</span>
+        <p class="small mb-1">每周${rule.weekdays.map(d => weekdays[d]).join('、')} · ${escapeHtml(rule.start_date)} 至 ${escapeHtml(rule.end_date)} · ${rule.require_adjacent ? '双人连座' : `${rule.target_count} 张`}</p>
+        <p class="small mb-1">${rule.next_date && rule.status === 'active' ? `下次乘车：${escapeHtml(rule.next_date)}` : ''} ${escapeHtml(rule.message)}</p>
+        ${rule.status === 'active' ? `<button type="button" class="btn btn-sm btn-outline-warning" onclick="stopRecurring('${escapeHtml(rule.schedule_id)}')">停止重复预约</button>` : ''}
+    </div>`).join(''); }
+    document.getElementById('scheduleList').innerHTML = `<h6>重复预约（${active.length}）</h6>` +
+        (active.length ? cards(active) : '<p class="small text-muted">暂无生效的重复预约</p>') +
+        (past.length ? `<details><summary>已结束的重复预约（${past.length}）</summary>${cards(past)}</details>` : '');
+}
+window.changeTaskView = function () { taskPage = 1; displayTasks(latestTasks); };
+window.turnTaskPage = function (delta) { taskPage += delta; displayTasks(latestTasks); };
 
 // 刷新任务列表 - 全局函数
 window.refreshTasks = async function () {
     try {
         const response = await fetch('/api/tasks');
         const result = await response.json();
-        if (result.success) displayTasks(result.data);
+        if (result.success) { latestTasks = result.data; displayTasks(latestTasks); }
+        const schedules = await fetch('/api/schedules');
+        const rules = await schedules.json();
+        if (rules.success) displaySchedules(rules.data);
     } catch (error) {
         console.error('刷新任务失败:', error);
     }
@@ -816,15 +893,48 @@ window.refreshTasks = async function () {
 function displayTasks(tasks) {
     const container = document.getElementById('taskList');
 
+    const statusText = {
+        pending: '准备中',
+        waiting: '等待开抢',
+        resolving: '等待当天班次',
+        running: '抢票中',
+        reconciling: '订单对账中',
+        trimming: '取消超额订单中',
+        awaiting_confirmation: '等待确认取消',
+        partial: '部分成功',
+        needs_attention: '需要人工处理',
+        success: '成功',
+        failed: '失败',
+        cancelled: '已取消'
+    };
+
+    const view = document.getElementById('taskView').value;
+    const query = document.getElementById('taskSearch').value.trim().toLowerCase();
+    const group = task => activeTaskStatuses.includes(task.status) ? 'active' : attentionTaskStatuses.includes(task.status) ? 'attention' : 'history';
+    const groups = {active: '进行中', attention: '需处理', history: '历史记录'};
+    tasks = tasks.filter(task => (view === 'all' || group(task) === view) &&
+        `${JSON.stringify(task.bus_info)} ${task.message} ${groups[group(task)]} ${task.status} ${statusText[task.status] || ''}`.toLowerCase().includes(query));
+    tasks = tasks.slice().sort((a, b) => String(b.created_at).localeCompare(String(a.created_at)));
+    const pages = Math.max(1, Math.ceil(tasks.length / taskPageSize));
+    taskPage = Math.max(1, Math.min(taskPage, pages));
+    document.getElementById('taskSummary').textContent = `${groups[view] || '全部任务'}：${tasks.length} 个 · 最新创建优先`;
+    document.getElementById('taskPagination').innerHTML = `<button type="button" class="btn btn-sm btn-outline-primary" onclick="turnTaskPage(-1)" ${taskPage === 1 ? 'disabled' : ''}>上一页</button><span>${taskPage} / ${pages}</span><button type="button" class="btn btn-sm btn-outline-primary" onclick="turnTaskPage(1)" ${taskPage === pages ? 'disabled' : ''}>下一页</button>`;
+    tasks = tasks.slice((taskPage - 1) * taskPageSize, taskPage * taskPageSize);
     if (tasks.length === 0) {
-        container.innerHTML = '<div class="alert alert-info">暂无任务</div>';
+        container.innerHTML = '<div class="alert alert-info">此分组暂无匹配任务</div>';
         return;
     }
 
     const statusIcons = {
         pending: 'hourglass-split',
         waiting: 'clock',
+        resolving: 'search',
         running: 'arrow-repeat',
+        reconciling: 'arrow-repeat',
+        trimming: 'scissors',
+        awaiting_confirmation: 'exclamation-circle',
+        partial: 'check-circle',
+        needs_attention: 'exclamation-triangle',
         success: 'check-circle',
         failed: 'x-circle',
         cancelled: 'dash-circle'
@@ -833,20 +943,19 @@ function displayTasks(tasks) {
     const statusColors = {
         pending: 'warning',
         waiting: 'info',
+        resolving: 'info',
         running: 'primary',
+        reconciling: 'primary',
+        trimming: 'warning',
+        awaiting_confirmation: 'warning',
+        partial: 'warning',
+        needs_attention: 'danger',
         success: 'success',
         failed: 'danger',
         cancelled: 'secondary'
     };
 
-    const statusText = {
-        pending: '准备中',
-        waiting: '等待开抢',
-        running: '抢票中',
-        success: '成功',
-        failed: '失败',
-        cancelled: '已取消'
-    };
+
 
     container.innerHTML = tasks.map(task => `
         <div class="task-item status-${task.status}">
@@ -854,20 +963,20 @@ function displayTasks(tasks) {
                 <div class="flex-grow-1">
                     <h6>
                         <i class="bi bi-${statusIcons[task.status] || 'info-circle'}"></i>
-                        ${task.bus_info.origin_address || ''} → ${task.bus_info.end_address || ''}
+                        ${escapeHtml(task.bus_info.origin_address)} → ${escapeHtml(task.bus_info.end_address)}
                         <span class="badge bg-${statusColors[task.status] || 'secondary'} status-badge ms-2">
                             ${statusText[task.status] || task.status}
                         </span>
                     </h6>
                     <p class="mb-1 text-muted small">
-                        <i class="bi bi-clock"></i> 发车: ${task.bus_info.origin_time || 'N/A'}
+                        <i class="bi bi-clock"></i> 发车: ${escapeHtml(task.bus_info.date)} ${escapeHtml(task.bus_info.origin_time || 'N/A')}
                         ${task.start_time ? ` | 开抢: ${task.start_time}` : ''}
                     </p>
                     <p class="mb-1 text-muted small">
                         <i class="bi bi-calendar"></i> 创建: ${task.created_at || 'N/A'}
                     </p>
                     <p class="mb-1">
-                        <i class="bi bi-info-circle"></i> ${task.message || '处理中...'}
+                        <i class="bi bi-info-circle"></i> ${escapeHtml(task.message || '处理中...')}
                     </p>
                     ${task.reserved_seats && task.reserved_seats.length > 0 ?
         `<p class="mb-0">
@@ -875,19 +984,34 @@ function displayTasks(tasks) {
                             <strong>已预订座位:</strong> ${task.reserved_seats.join(', ')}
                         </p>`
         : ''}
+                    ${task.adjacent_pair && task.adjacent_pair.length ?
+        `<p class="mb-0 text-success"><strong>已确认连座:</strong> ${task.adjacent_pair.join(' / ')}</p>` : ''}
+                    ${task.require_adjacent && task.current_pair && task.current_pair.length && !(task.adjacent_pair && task.adjacent_pair.length) ?
+        `<p class="mb-0 text-muted"><strong>尝试座位对:</strong> ${task.current_pair.join(' / ')}</p>` : ''}
+                    ${task.uncertain_seats && task.uncertain_seats.length ?
+        `<p class="mb-0 text-warning"><strong>结果待核对座位:</strong> ${task.uncertain_seats.join(', ')}</p>` : ''}
+                    ${task.kept_orders && task.kept_orders.length ?
+        `<p class="mb-0 text-success"><strong>保留订单:</strong> ${task.kept_orders.map(order => `座位${order.seat_number}`).join(', ')}</p>` : ''}
+                    ${task.excess_orders && task.excess_orders.length ?
+        `<p class="mb-0 text-warning"><strong>待取消超额订单:</strong> ${task.excess_orders.map(order => `座位${order.seat_number}`).join(', ')}</p>` : ''}
+                    ${task.cancelled_orders && task.cancelled_orders.length ?
+        `<p class="mb-0 text-muted"><strong>已取消:</strong> ${task.cancelled_orders.map(order => `座位${order.seat_number}`).join(', ')}</p>` : ''}
                     <p class="mb-0 text-muted small">
                         <i class="bi bi-gear"></i> 
-                        ${task.auto_mode ? `自动模式 (目标${task.target_count || 1}个)` : '手动模式'}
+                        ${task.require_adjacent ? '自动双人连座（必须同排相邻）' : `自动抢票（目标 ${task.target_count || 1} 张）`}
                     </p>
                 </div>
                 <div class="btn-group">
-                    ${task.status === 'running' || task.status === 'waiting' ?
+                    <button type="button" class="btn btn-sm btn-outline-primary" onclick="openRecurring('${task.task_id}')" title="按此任务创建每周重复预约" aria-label="按此任务创建每周重复预约"><i class="bi bi-calendar-plus"></i></button>
+                    ${task.status === 'awaiting_confirmation' ?
+        `<button class="btn btn-sm btn-warning" onclick="trimTask('${task.task_id}')" title="确认取消超额订单"><i class="bi bi-scissors"></i></button>` : ''}
+                    ${['pending', 'running', 'waiting', 'resolving', 'reconciling'].includes(task.status) ?
         `<button class="btn btn-sm btn-warning" onclick="cancelTask('${task.task_id}')" title="取消任务">
                             <i class="bi bi-pause-circle"></i>
                         </button>` : ''}
-                    <button class="btn btn-sm btn-danger" onclick="deleteTask('${task.task_id}')" title="删除任务">
+                    ${['pending', 'running', 'waiting', 'resolving', 'reconciling', 'trimming', 'awaiting_confirmation'].includes(task.status) ? '' : `<button class="btn btn-sm btn-danger" onclick="deleteTask('${task.task_id}')" title="删除任务">
                         <i class="bi bi-trash"></i>
-                    </button>
+                    </button>`}
                 </div>
             </div>
         </div>
@@ -913,6 +1037,23 @@ window.cancelTask = async function (taskId) {
     }
 };
 
+window.trimTask = async function (taskId) {
+    const confirmed = await showConfirm('只会取消本轮对账识别出的超额待支付订单，是否继续？', '确认取消超额订单');
+    if (!confirmed) return;
+    try {
+        const response = await fetch(`/api/tasks/${taskId}/trim`, {method: 'POST'});
+        const result = await response.json();
+        if (result.success) {
+            toast.success('超额订单处理完成');
+            refreshTasks();
+        } else {
+            toast.error(result.error || '处理失败');
+        }
+    } catch (error) {
+        toast.error('网络请求失败: ' + error.message);
+    }
+};
+
 // 删除任务 - 全局函数
 window.deleteTask = async function (taskId) {
     const confirmed = await showConfirm('确定要删除此任务吗？删除后无法恢复。', '删除任务');
@@ -932,6 +1073,31 @@ window.deleteTask = async function (taskId) {
     }
 };
 
+window.deleteExpiredTasks = async function (button) {
+    button.disabled = true;
+    try {
+        const confirmed = await showConfirm(
+            '清除已到发车时间且已结束的任务，以及已结束的重复预约。仍在生效的预约和车票订单会保留。删除后无法恢复。',
+            '清除过期任务');
+        if (!confirmed) return;
+        const response = await fetch('/api/tasks/expired', {method: 'DELETE'});
+        const result = await response.json();
+        if (result.success) {
+            const schedules = result.deleted_schedules || 0;
+            toast.success(result.deleted || schedules
+                ? `已清除 ${result.deleted} 个过期任务和 ${schedules} 条已结束的重复预约`
+                : '没有可清除的过期任务或已结束的重复预约');
+            await refreshTasks();
+        } else {
+            toast.error(result.error || '清除失败');
+        }
+    } catch (error) {
+        toast.error('清除失败: ' + error.message);
+    } finally {
+        button.disabled = false;
+    }
+};
+
 // 加载配置
 async function loadConfig() {
     try {
@@ -946,6 +1112,9 @@ async function loadConfig() {
             document.getElementById('apiToken').value = config.API_TOKEN || '';
             document.getElementById('apiTime').value = config.API_TIME || '';
             document.getElementById('userId').value = config.USER_ID || '';
+            document.getElementById('apiToken').dataset.configured = config.has_api_token ? 'true' : 'false';
+            document.getElementById('apiTime').dataset.configured = config.has_api_time ? 'true' : 'false';
+            document.getElementById('userId').dataset.configured = config.has_user_id ? 'true' : 'false';
 
             // 通知配置
             const notificationMethods = config.notification_methods || [];
@@ -954,7 +1123,7 @@ async function loadConfig() {
             const emailEnabled = notificationMethods.includes('email');
             document.getElementById('enableEmail').checked = emailEnabled;
 
-            if (emailEnabled && config.email_config) {
+            if (config.email_config) {
                 document.getElementById('smtpServer').value = config.email_config.smtp_server || 'smtp.qq.com';
                 document.getElementById('smtpPort').value = config.email_config.smtp_port || '465';
                 document.getElementById('senderEmail').value = config.email_config.sender_email || '';
@@ -966,7 +1135,7 @@ async function loadConfig() {
             const wechatEnabled = notificationMethods.includes('wechat_work');
             document.getElementById('enableWechat').checked = wechatEnabled;
 
-            if (wechatEnabled && config.wechat_config) {
+            if (config.wechat_config) {
                 document.getElementById('wechatWebhook').value = config.wechat_config.webhook_url || '';
             }
         }
@@ -1031,50 +1200,43 @@ window.saveConfig = async function () {
         USER_ID: document.getElementById('userId').value.trim(),
 
         notification_methods: [],
-        email_config: {},
-        wechat_config: {}
-    };
-
-    if (document.getElementById('enableEmail').checked) {
-        config.notification_methods.push('email');
-        config.email_config = {
+        email_config: {
             smtp_server: document.getElementById('smtpServer').value.trim() || 'smtp.qq.com',
             smtp_port: document.getElementById('smtpPort').value.trim() || '465',
             sender_email: document.getElementById('senderEmail').value.trim(),
             sender_password: document.getElementById('senderPassword').value.trim(),
             receiver_email: document.getElementById('receiverEmail').value.trim()
-        };
-    }
-
-    if (document.getElementById('enableWechat').checked) {
-        config.notification_methods.push('wechat_work');
-        config.wechat_config = {
+        },
+        wechat_config: {
             webhook_url: document.getElementById('wechatWebhook').value.trim()
-        };
-    }
+        }
+    };
+
+    if (document.getElementById('enableEmail').checked) config.notification_methods.push('email');
+    if (document.getElementById('enableWechat').checked) config.notification_methods.push('wechat_work');
 
     // 前端验证
-    if (!config.API_TOKEN) {
+    if (!config.API_TOKEN && document.getElementById('apiToken').dataset.configured !== 'true') {
         toast.warning('请输入 API Token');
         return;
     }
 
-    if (config.API_TOKEN.length !== 32) {
+    if (config.API_TOKEN && config.API_TOKEN.length !== 32) {
         toast.warning('API Token 必须是32位字符');
         return;
     }
 
-    if (!config.API_TIME) {
+    if (!config.API_TIME && document.getElementById('apiTime').dataset.configured !== 'true') {
         toast.warning('请输入 API Time');
         return;
     }
 
-    if (config.API_TIME.length !== 13) {
+    if (config.API_TIME && config.API_TIME.length !== 13) {
         toast.warning('API Time 必须是13位时间戳');
         return;
     }
 
-    if (!config.USER_ID) {
+    if (!config.USER_ID && document.getElementById('userId').dataset.configured !== 'true') {
         toast.warning('请输入用户ID');
         return;
     }
@@ -1090,6 +1252,7 @@ window.saveConfig = async function () {
 
         if (result.success) {
             configCache = null;
+            await loadConfig();
             toast.success('配置保存成功！');
             bootstrap.Modal.getInstance(document.getElementById('configModal')).hide();
         } else {
@@ -1106,6 +1269,10 @@ function updateCredentialStatus(elementId, value) {
     if (!element) return;
 
     if (value && value !== null && value !== 'null') {
+        if (value === true) {
+            element.innerHTML = '<i class="bi bi-check-circle-fill text-success"></i> 已捕获';
+            return;
+        }
         const masked = value.length > 8 ?
             value.substring(0, 4) + '***' + value.substring(value.length - 4) :
             value.substring(0, 2) + '***';
@@ -1393,60 +1560,6 @@ window.applyProxyCredentials = async function () {
     }
 };
 
-// 确保在文件开头就定义所有全局函数
-(function () {
-    'use strict';
-
-    window.openProxyCapture = async function () {
-        try {
-            // 启动代理服务器
-            const response = await fetch('/api/proxy/start', {method: 'POST'});
-            const result = await response.json();
-
-            if (result.success) {
-                // 显示模态框
-                proxyModal = new bootstrap.Modal(document.getElementById('proxyCaptureModal'));
-                proxyModal.show();
-
-                // 更新配置信息
-                document.getElementById('proxyServerIP').textContent = result.local_ip;
-                document.getElementById('proxyServerPort').textContent = result.port;
-
-                // 显示配置说明
-                document.getElementById('proxyStatus').innerHTML = `
-                    <div class="alert alert-success">
-                        <i class="bi bi-check-circle"></i> 代理服务器已启动
-                    </div>
-                `;
-                document.getElementById('proxyInstructions').style.display = 'block';
-
-                // 重置状态
-                document.getElementById('applyCredentialsBtn').style.display = 'none';
-                updateCredentialStatus('tokenStatus', null);
-                updateCredentialStatus('timeStatus', null);
-                updateCredentialStatus('useridStatus', null);
-
-                setTimeout(() => {
-                    const progressCard = document.querySelector('#proxyInstructions .card:last-child');
-                    if (progressCard) {
-                        progressCard.classList.add('shimmer-effect');
-                    }
-                }, 100);
-
-                // 开始轮询检查捕获状态
-                startProxyStatusCheck();
-            } else {
-                toast.error(result.error || '启动代理失败');
-            }
-        } catch (error) {
-            toast.error('网络请求失败: ' + error.message);
-        }
-    };
-
-    // 确保在页面卸载时停止代理
-    window.addEventListener('beforeunload', function () {
-        if (proxyCheckInterval) {
-            stopProxyCapture();
-        }
-    });
-})();
+window.addEventListener('beforeunload', function () {
+    if (proxyCheckInterval) stopProxyCapture();
+});
